@@ -1,14 +1,28 @@
 # -*- coding: utf-8 -*-
 """每天自动抓取 ClashNode 订阅，生成 ClashMetaForAndroid(Mihomo) 配置。
 
+流程: 抓取 -> 去重 -> TCP 连通性筛选 -> 用 mihomo 真实测速(走代理请求 gstatic 204)
+      -> 只保留延迟最低的一批节点 -> 输出 clash.yaml
+
 输出: 同目录下的 clash.yaml
 失败(无可用节点)时以非 0 退出，避免用空配置覆盖已有文件。
 """
+import gzip
 import ipaddress
+import json
+import os
+import platform
 import re
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +34,17 @@ SRC = "https://node.clashnode.cc/uploads/{y}/{m}/{i}-{d}.yaml"
 MIRROR = "https://gh-proxy.com/https://raw.githubusercontent.com/"
 ACL = MIRROR + "ACL4SSR/ACL4SSR/master/Clash/"
 GEO = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/"
+
+# 保留节点数量: 总榜前 TOP_TOTAL 个，且每个地区至少保留 TOP_PER_REGION 个
+TOP_TOTAL = 250
+TOP_PER_REGION = 20
+
+MIHOMO_VERSION = "v1.19.35"
+PROBE_API = "http://127.0.0.1:19090"
+PROBE_SECRET = "probe-secret"
+PROBE_URL = "https://www.gstatic.com/generate_204"
+PROBE_TIMEOUT_MS = 3000
+PROBE_CONCURRENCY = 96
 
 UDP_TYPES = {"hysteria", "hysteria2", "tuic", "wireguard"}
 SUPPORTED = UDP_TYPES | {"ss", "ssr", "socks5", "http", "vmess", "vless", "trojan", "anytls", "snell"}
@@ -116,6 +141,145 @@ def load_sources():
     return None, []
 
 
+# ---------------- mihomo 真实测速 ----------------
+
+def mihomo_asset():
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "amd64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "arm64"
+    else:
+        arch = machine
+    if system == "linux":
+        return f"mihomo-linux-{arch}-{MIHOMO_VERSION}.gz", f"mihomo-{MIHOMO_VERSION}"
+    if system == "windows":
+        return f"mihomo-windows-{arch}-{MIHOMO_VERSION}.zip", f"mihomo-{MIHOMO_VERSION}.exe"
+    return None, None
+
+
+def ensure_mihomo():
+    """返回可执行的 mihomo 路径；找不到则自动下载。"""
+    env_bin = os.environ.get("MIHOMO_BIN")
+    if env_bin and os.path.exists(env_bin):
+        return env_bin
+    asset, exe = mihomo_asset()
+    if not asset:
+        return None
+    local = os.path.join(".", "bin", exe)
+    if os.path.exists(local):
+        return local
+    os.makedirs("./bin", exist_ok=True)
+    base = f"https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/{asset}"
+    urls = [base, "https://gh-proxy.com/" + base]
+    raw_path = os.path.join("./bin", asset)
+    for u in urls:
+        try:
+            print(f"下载 mihomo: {u}")
+            urllib.request.urlretrieve(u, raw_path)
+            break
+        except Exception as e:
+            print(f"  下载失败: {e}")
+    else:
+        return None
+    if asset.endswith(".gz"):
+        with gzip.open(raw_path, "rb") as fi, open(local, "wb") as fo:
+            shutil.copyfileobj(fi, fo)
+        os.chmod(local, 0o755)
+    else:
+        with zipfile.ZipFile(raw_path) as z:
+            for n in z.namelist():
+                if n.endswith(".exe"):
+                    with z.open(n) as fi, open(local, "wb") as fo:
+                        shutil.copyfileobj(fi, fo)
+                    break
+    os.remove(raw_path)
+    return local if os.path.exists(local) else None
+
+
+def api_get(path, timeout=15):
+    req = urllib.request.Request(PROBE_API + path, headers={"Authorization": f"Bearer {PROBE_SECRET}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def probe_delays(binary, proxies):
+    """启动一个临时 mihomo，通过它的 API 实测每个节点的延迟。返回 {name: 延迟ms}。"""
+    workdir = tempfile.mkdtemp(prefix="mihomo-probe-")
+    conf = {
+        "mixed-port": 17890,
+        "allow-lan": False,
+        "mode": "rule",
+        "log-level": "silent",
+        "external-controller": "127.0.0.1:19090",
+        "secret": PROBE_SECRET,
+        "proxies": proxies,
+        "rules": ["MATCH,DIRECT"],
+    }
+    conf_path = os.path.join(workdir, "probe.yaml")
+    with open(conf_path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(conf, f, allow_unicode=True, sort_keys=False)
+
+    proc = subprocess.Popen([binary, "-d", workdir, "-f", conf_path],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        ready = False
+        for _ in range(60):
+            time.sleep(1)
+            try:
+                api_get("/version", timeout=2)
+                ready = True
+                break
+            except Exception:
+                if proc.poll() is not None:
+                    print("mihomo 提前退出，跳过测速")
+                    return {}
+        if not ready:
+            print("mihomo API 未就绪，跳过测速")
+            return {}
+
+        def one(p):
+            name = p["name"]
+            q = urllib.parse.urlencode({"timeout": PROBE_TIMEOUT_MS, "url": PROBE_URL})
+            try:
+                r = api_get(f"/proxies/{urllib.parse.quote(name, safe='')}/delay?{q}", timeout=20)
+                return name, int(r.get("delay", 0))
+            except Exception:
+                return name, 0
+
+        with ThreadPoolExecutor(max_workers=PROBE_CONCURRENCY) as pool:
+            results = list(pool.map(one, proxies))
+        return {n: d for n, d in results if d > 0}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def pick_fastest(nodes, delays):
+    """按延迟选: 总榜前 TOP_TOTAL + 各地区保底 TOP_PER_REGION。"""
+    ranked = sorted(delays.items(), key=lambda kv: kv[1])
+    by_name = {p["name"]: p for p in nodes}
+    chosen, seen = [], set()
+    for name, _ in ranked[:TOP_TOTAL]:
+        if name in by_name and name not in seen:
+            chosen.append(name)
+            seen.add(name)
+    per_region = {}
+    for name, d in ranked:
+        per_region.setdefault(region_of(name), []).append((name, d))
+    for reg, items in per_region.items():
+        for name, _ in items[:TOP_PER_REGION]:
+            if name not in seen:
+                chosen.append(name)
+                seen.add(name)
+    return [by_name[n] for n in chosen]
+
+
 def main():
     date_name, raw = load_sources()
     if not raw:
@@ -159,16 +323,38 @@ def main():
 
     keep_tcp = [cleaned[i][1] for i in sorted(alive)]
     keep_udp = [cleaned[i][1] for i in sorted(udp_alive)][:160]
-    nodes = keep_tcp + keep_udp
-    print(f"TCP 可连通 {len(keep_tcp)}，UDP 型 {len(keep_udp)}，合计 {len(nodes)}")
-    if len(nodes) < 5:
+    candidates = keep_tcp + keep_udp
+    print(f"TCP 可连通 {len(keep_tcp)}，UDP 型 {len(keep_udp)}，候选 {len(candidates)}")
+    if len(candidates) < 5:
         print("可用节点过少，放弃写入")
         sys.exit(1)
 
+    # 给候选节点临时编唯一名，供测速 API 使用
+    for idx, p in enumerate(candidates):
+        base = str(p.get("name", "node")).strip()
+        base = "".join(ch for ch in base if ch.isprintable())[:24] or "node"
+        p["name"] = f"{idx + 1:03d} {base}"
+
+    binary = ensure_mihomo()
+    nodes = None
+    if binary:
+        print(f"开始真实测速（{len(candidates)} 个节点）…")
+        t0 = time.time()
+        delays = probe_delays(binary, candidates)
+        print(f"测速完成，可用 {len(delays)} 个，耗时 {time.time() - t0:.0f}s")
+        if delays:
+            nodes = pick_fastest(candidates, delays)
+            print(f"保留最快 {len(nodes)} 个")
+    else:
+        print("[warn] 没有 mihomo 可执行文件，跳过测速")
+
+    if not nodes:
+        # 兜底：测速不可用时按原顺序取前 300 个
+        nodes = candidates[:300]
+
     regions, used = {}, set()
     for idx, p in enumerate(nodes):
-        base = str(p.pop("name", "node")).strip()
-        base = "".join(ch for ch in base if ch.isprintable())[:24] or "node"
+        base = re.sub(r"^\d{3}\s+", "", p["name"]).strip() or "node"
         name = f"{idx + 1:03d} {base}"
         while name in used:
             name += "'"
@@ -295,7 +481,7 @@ def main():
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("# ClashMetaForAndroid (Mihomo) 配置\n")
         f.write(f"# 生成日期: {date_name}  节点数: {len(nodes)}\n")
-        f.write("# 节点来源: ClashNode 当日公开订阅（已去重 + 连通性筛选）\n")
+        f.write("# 节点来源: ClashNode 当日公开订阅（已去重 + 真实测速筛选，仅保留最快的一批）\n")
         yaml.safe_dump(config, f, allow_unicode=True, sort_keys=False, default_flow_style=False, width=4096)
 
     stat = {}
