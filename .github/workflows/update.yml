@@ -2,7 +2,9 @@ name: Update Clash Profile
 
 on:
   schedule:
-    - cron: "0 22 * * *"   # UTC 22:00 = 北京时间 06:00
+    # GitHub 定时任务不保证准点，整点(:00)是负载高峰延迟最久，这里避开整点并跑两次兜底
+    - cron: "23 21 * * *"   # UTC 21:23 = 北京时间 05:23
+    - cron: "41 23 * * *"   # UTC 23:41 = 北京时间 07:41（备用）
   workflow_dispatch:        # 也可以在 Actions 页面手动触发
   push:
     branches: [main]
