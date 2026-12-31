@@ -36,8 +36,13 @@ ACL = MIRROR + "ACL4SSR/ACL4SSR/master/Clash/"
 GEO = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/"
 
 # 保留节点数量: 总榜前 TOP_TOTAL 个，且每个地区至少保留 TOP_PER_REGION 个
-TOP_TOTAL = 250
-TOP_PER_REGION = 20
+# 节点池越小，手机端 url-test 测速越快、列表越清爽
+TOP_TOTAL = 120
+TOP_PER_REGION = 15
+# 公开匿名代理质量差、隐私风险高，不纳入
+LOW_QUALITY_TYPES = {"http", "socks5"}
+# 节点在配置里的排列顺序（亚洲在前，方便手动挑；美国放最后）
+REGION_ORDER = ["香港", "台湾", "日本", "新加坡", "韩国", "其他地区", "美国"]
 
 MIHOMO_VERSION = "v1.19.35"
 PROBE_API = "http://127.0.0.1:19090"
@@ -292,7 +297,7 @@ def main():
         if not isinstance(p, dict):
             continue
         t = str(p.get("type", "")).lower()
-        if t not in SUPPORTED:
+        if t not in SUPPORTED or t in LOW_QUALITY_TYPES:
             continue
         server, port = str(p.get("server", "")), p.get("port")
         if not server or not port:
@@ -345,16 +350,29 @@ def main():
         if delays:
             nodes = pick_fastest(candidates, delays)
             print(f"保留最快 {len(nodes)} 个")
+            if len(nodes) < 10:
+                print(f"可用节点仅 {len(nodes)} 个，疑似测速异常，放弃写入")
+                sys.exit(1)
     else:
         print("[warn] 没有 mihomo 可执行文件，跳过测速")
 
     if not nodes:
-        # 兜底：测速不可用时按原顺序取前 300 个
-        nodes = candidates[:300]
+        # 兜底：测速不可用时按原顺序取前 150 个
+        nodes = candidates[:150]
+
+    def base_name(p):
+        return re.sub(r"^\d{3}\s+", "", p["name"]).strip() or "node"
+
+    def region_rank(p):
+        r = region_of(base_name(p))
+        return REGION_ORDER.index(r) if r in REGION_ORDER else len(REGION_ORDER)
+
+    # 稳定排序：亚洲节点排前面（编号 001 起），同一地区内仍按延迟从低到高
+    nodes.sort(key=region_rank)
 
     regions, used = {}, set()
     for idx, p in enumerate(nodes):
-        base = re.sub(r"^\d{3}\s+", "", p["name"]).strip() or "node"
+        base = base_name(p)
         name = f"{idx + 1:03d} {base}"
         while name in used:
             name += "'"
@@ -362,8 +380,9 @@ def main():
         p["name"] = name
         regions.setdefault(region_of(base), []).append(name)
 
-    order = ["香港", "日本", "新加坡", "美国", "台湾", "韩国", "其他地区"]
+    order = ["香港", "台湾", "日本", "新加坡", "韩国", "美国", "其他地区"]
     region_groups = [r for r in order if regions.get(r)]
+    asia_names = [n for r in ("香港", "台湾", "日本", "新加坡", "韩国") for n in regions.get(r, [])]
     all_names = [p["name"] for p in nodes]
 
     def provider(n):
@@ -377,20 +396,31 @@ def main():
         "Telegram", "GlobalMedia", "ProxyLite", "ChinaDomain", "ChinaCompanyIp",
     ]}
 
+    TEST_URL = "https://www.gstatic.com/generate_204"
+    top_groups = ["♻️ 自动选择", "🔁 故障转移"]
+    if asia_names:
+        top_groups.append("🌏 亚洲优先")
     proxy_groups = [
         {"name": "🚀 节点选择", "type": "select",
-         "proxies": ["♻️ 自动选择", "🔁 故障转移"] + region_groups + ["🎯 全球直连"]},
-        {"name": "♻️ 自动选择", "type": "url-test", "url": "https://www.gstatic.com/generate_204",
-         "interval": 600, "tolerance": 80, "lazy": True, "proxies": all_names},
-        {"name": "🔁 故障转移", "type": "fallback", "url": "https://www.gstatic.com/generate_204",
-         "interval": 600, "lazy": True, "proxies": all_names},
+         "proxies": top_groups + region_groups + ["🎯 全球直连"]},
+        {"name": "♻️ 自动选择", "type": "url-test", "url": TEST_URL,
+         "interval": 300, "tolerance": 50, "lazy": True, "proxies": all_names},
+        {"name": "🔁 故障转移", "type": "fallback", "url": TEST_URL,
+         "interval": 300, "lazy": True, "proxies": all_names},
     ]
+    if asia_names:
+        # 亚洲节点单独一组做 url-test；外层「亚洲优先」用 fallback 兜底：
+        # 亚洲整组不可用时自动回退到「♻️ 自动选择」（全部节点），不会出现选中后连不上的情况
+        proxy_groups.append({"name": "🌏 亚洲节点", "type": "url-test", "url": TEST_URL,
+                             "interval": 300, "tolerance": 50, "lazy": True, "proxies": asia_names})
+        proxy_groups.append({"name": "🌏 亚洲优先", "type": "fallback", "url": TEST_URL,
+                             "interval": 300, "lazy": True, "proxies": ["🌏 亚洲节点", "♻️ 自动选择"]})
     for r in region_groups:
-        proxy_groups.append({"name": r, "type": "url-test", "url": "https://www.gstatic.com/generate_204",
-                             "interval": 600, "tolerance": 80, "lazy": True, "proxies": regions[r]})
+        proxy_groups.append({"name": r, "type": "url-test", "url": TEST_URL,
+                             "interval": 300, "tolerance": 50, "lazy": True, "proxies": regions[r]})
     proxy_groups += [
-        {"name": "🌍 国外媒体", "type": "select", "proxies": ["🚀 节点选择"] + region_groups + ["🎯 全球直连"]},
-        {"name": "📲 电报信息", "type": "select", "proxies": ["🚀 节点选择"] + region_groups + ["🎯 全球直连"]},
+        {"name": "🌍 国外媒体", "type": "select", "proxies": ["🚀 节点选择"] + (["🌏 亚洲优先"] if asia_names else []) + region_groups + ["🎯 全球直连"]},
+        {"name": "📲 电报信息", "type": "select", "proxies": ["🚀 节点选择"] + (["🌏 亚洲优先"] if asia_names else []) + region_groups + ["🎯 全球直连"]},
         {"name": "Ⓜ️ 微软服务", "type": "select", "proxies": ["🎯 全球直连", "🚀 节点选择"]},
         {"name": "🍎 苹果服务", "type": "select", "proxies": ["🎯 全球直连", "🚀 节点选择"]},
         {"name": "🎯 全球直连", "type": "select", "proxies": ["DIRECT"]},
