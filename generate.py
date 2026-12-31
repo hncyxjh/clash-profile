@@ -31,8 +31,8 @@ import yaml
 OUT = "clash.yaml"
 SRC = "https://node.clashnode.cc/uploads/{y}/{m}/{i}-{d}.yaml"
 
-MIRROR = "https://gh-proxy.com/https://raw.githubusercontent.com/"
-ACL = MIRROR + "ACL4SSR/ACL4SSR/master/Clash/"
+# 规则集走 jsdelivr CDN: 实测国内下载比 gh-proxy 快一倍，且不依赖第三方转发可用性
+ACL = "https://testingcf.jsdelivr.net/gh/ACL4SSR/ACL4SSR@master/Clash/"
 GEO = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/"
 
 # 保留节点数量: 总榜前 TOP_TOTAL 个，且每个地区至少保留 TOP_PER_REGION 个
@@ -41,8 +41,6 @@ TOP_TOTAL = 120
 TOP_PER_REGION = 15
 # 公开匿名代理质量差、隐私风险高，不纳入
 LOW_QUALITY_TYPES = {"http", "socks5"}
-# 节点在配置里的排列顺序（亚洲在前，方便手动挑；美国放最后）
-REGION_ORDER = ["香港", "台湾", "日本", "新加坡", "韩国", "其他地区", "美国"]
 
 MIHOMO_VERSION = "v1.19.35"
 PROBE_API = "http://127.0.0.1:19090"
@@ -363,13 +361,6 @@ def main():
     def base_name(p):
         return re.sub(r"^\d{3}\s+", "", p["name"]).strip() or "node"
 
-    def region_rank(p):
-        r = region_of(base_name(p))
-        return REGION_ORDER.index(r) if r in REGION_ORDER else len(REGION_ORDER)
-
-    # 稳定排序：亚洲节点排前面（编号 001 起），同一地区内仍按延迟从低到高
-    nodes.sort(key=region_rank)
-
     regions, used = {}, set()
     for idx, p in enumerate(nodes):
         base = base_name(p)
@@ -382,7 +373,6 @@ def main():
 
     order = ["香港", "台湾", "日本", "新加坡", "韩国", "美国", "其他地区"]
     region_groups = [r for r in order if regions.get(r)]
-    asia_names = [n for r in ("香港", "台湾", "日本", "新加坡", "韩国") for n in regions.get(r, [])]
     all_names = [p["name"] for p in nodes]
 
     def provider(n):
@@ -398,8 +388,6 @@ def main():
 
     TEST_URL = "https://www.gstatic.com/generate_204"
     top_groups = ["♻️ 自动选择", "🔁 故障转移"]
-    if asia_names:
-        top_groups.append("🌏 亚洲优先")
     proxy_groups = [
         {"name": "🚀 节点选择", "type": "select",
          "proxies": top_groups + region_groups + ["🎯 全球直连"]},
@@ -408,19 +396,12 @@ def main():
         {"name": "🔁 故障转移", "type": "fallback", "url": TEST_URL,
          "interval": 300, "lazy": True, "proxies": all_names},
     ]
-    if asia_names:
-        # 亚洲节点单独一组做 url-test；外层「亚洲优先」用 fallback 兜底：
-        # 亚洲整组不可用时自动回退到「♻️ 自动选择」（全部节点），不会出现选中后连不上的情况
-        proxy_groups.append({"name": "🌏 亚洲节点", "type": "url-test", "url": TEST_URL,
-                             "interval": 300, "tolerance": 50, "lazy": True, "proxies": asia_names})
-        proxy_groups.append({"name": "🌏 亚洲优先", "type": "fallback", "url": TEST_URL,
-                             "interval": 300, "lazy": True, "proxies": ["🌏 亚洲节点", "♻️ 自动选择"]})
     for r in region_groups:
         proxy_groups.append({"name": r, "type": "url-test", "url": TEST_URL,
                              "interval": 300, "tolerance": 50, "lazy": True, "proxies": regions[r]})
     proxy_groups += [
-        {"name": "🌍 国外媒体", "type": "select", "proxies": ["🚀 节点选择"] + (["🌏 亚洲优先"] if asia_names else []) + region_groups + ["🎯 全球直连"]},
-        {"name": "📲 电报信息", "type": "select", "proxies": ["🚀 节点选择"] + (["🌏 亚洲优先"] if asia_names else []) + region_groups + ["🎯 全球直连"]},
+        {"name": "🌍 国外媒体", "type": "select", "proxies": ["🚀 节点选择"] + region_groups + ["🎯 全球直连"]},
+        {"name": "📲 电报信息", "type": "select", "proxies": ["🚀 节点选择"] + region_groups + ["🎯 全球直连"]},
         {"name": "Ⓜ️ 微软服务", "type": "select", "proxies": ["🎯 全球直连", "🚀 节点选择"]},
         {"name": "🍎 苹果服务", "type": "select", "proxies": ["🎯 全球直连", "🚀 节点选择"]},
         {"name": "🎯 全球直连", "type": "select", "proxies": ["DIRECT"]},
@@ -429,7 +410,6 @@ def main():
     ]
 
     rules = [
-        "DOMAIN-SUFFIX,nodebuf.com,🚀 节点选择",
         "RULE-SET,LocalAreaNetwork,🎯 全球直连",
         "RULE-SET,BanAD,🛑 全球拦截",
         "RULE-SET,BanProgramAD,🛑 全球拦截",
